@@ -1,0 +1,172 @@
+// Debate history stored in the backend SQLite database via REST API.
+// All functions are async. The full DebateRecord (including responses)
+// is stored server-side so the detail page works across browsers/sessions.
+
+export interface DebateRecord {
+  id: string            // case_id from backend
+  case_title: string
+  case_type: string
+  plaintiff: string
+  defendant: string
+  jurisdiction: string
+  winner: string
+  confidence: number
+  judgment: string
+  settlement: string | null
+  round_count: number
+  agent_count: number
+  created_at: string   // ISO string
+  responses: {
+    role: string
+    position: string
+    argument: string
+    legal_basis: string[]
+    evidence_used: string[]
+    confidence: number
+    round: number
+    round_type: string
+  }[]
+}
+
+function apiBase(): string {
+  if (typeof window === "undefined") {
+    return process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001"
+  }
+  const env = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001"
+  const pageHost = window.location.hostname
+  const pageLocal = pageHost === "localhost" || pageHost === "127.0.0.1" || pageHost === "::1"
+  try {
+    const u = new URL(env)
+    const localHost = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1"
+    if (localHost && !pageLocal) {
+      // Same logic as api.ts: HTTPS reverse proxy → use relative URL (same origin)
+      if (window.location.protocol === "https:") return ""
+      return `${window.location.protocol}//${pageHost}:8001`
+    }
+    return u.toString().replace(/\/$/, "")
+  } catch {
+    return `${window.location.protocol}//${pageHost}:8001`
+  }
+}
+
+export async function loadHistory(): Promise<DebateRecord[]> {
+  try {
+    const res = await fetch(`${apiBase()}/api/history`)
+    if (!res.ok) return []
+    return res.json()
+  } catch {
+    return []
+  }
+}
+
+export async function saveRecord(record: DebateRecord): Promise<void> {
+  const url = `${apiBase()}/api/history`
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(record),
+    })
+    if (!res.ok) {
+      console.error("[history] saveRecord HTTP error", res.status, await res.text())
+    }
+  } catch (e) {
+    console.error("[history] saveRecord network error", e)
+  }
+}
+
+export async function deleteRecord(id: string): Promise<void> {
+  try {
+    await fetch(`${apiBase()}/api/history/${id}`, { method: "DELETE" })
+  } catch { /* ignore */ }
+}
+
+export async function clearHistory(): Promise<void> {
+  try {
+    await fetch(`${apiBase()}/api/history`, { method: "DELETE" })
+  } catch { /* ignore */ }
+}
+
+// ── Download helpers ──────────────────────────────────────────────────────────
+
+export function downloadJSON(record: DebateRecord): void {
+  const blob = new Blob([JSON.stringify(record, null, 2)], { type: "application/json" })
+  triggerDownload(blob, `debate_${record.id.slice(0, 8)}.json`)
+}
+
+export function downloadText(record: DebateRecord): void {
+  const lines: string[] = []
+  lines.push("═".repeat(72))
+  lines.push("LEGAL AI DEBATE SYSTEM — DEBATE TRANSCRIPT")
+  lines.push("═".repeat(72))
+  lines.push(`Case:        ${record.case_title}`)
+  lines.push(`Type:        ${record.case_type}`)
+  lines.push(`Jurisdiction:${record.jurisdiction}`)
+  lines.push(`Plaintiff:   ${record.plaintiff}`)
+  lines.push(`Defendant:   ${record.defendant}`)
+  lines.push(`Date:        ${new Date(record.created_at).toLocaleString()}`)
+  lines.push("")
+
+  const byRound = record.responses.reduce<Map<string, typeof record.responses>>((m, r) => {
+    const key = `${r.round}::${r.round_type}`
+    if (!m.has(key)) m.set(key, [])
+    m.get(key)!.push(r)
+    return m
+  }, new Map())
+
+  for (const [key, resps] of byRound.entries()) {
+    const [rndNum, rndType] = key.split("::")
+    lines.push("─".repeat(72))
+    lines.push(`ROUND ${rndNum} — ${rndType}`)
+    lines.push("─".repeat(72))
+    for (const r of resps) {
+      lines.push("")
+      lines.push(`[${r.role}] ${r.position}`)
+      lines.push(`Confidence: ${Math.round(r.confidence * 100)}%`)
+      lines.push("")
+      lines.push(r.argument)
+      if (r.legal_basis.length > 0) {
+        lines.push("")
+        lines.push("Legal Basis:")
+        r.legal_basis.forEach(b => lines.push(`  • ${b}`))
+      }
+      if (r.evidence_used.length > 0) {
+        lines.push("")
+        lines.push("Evidence:")
+        r.evidence_used.forEach(e => lines.push(`  • ${e}`))
+      }
+    }
+    lines.push("")
+  }
+
+  lines.push("═".repeat(72))
+  lines.push("FINAL JUDGMENT")
+  lines.push("═".repeat(72))
+  lines.push(record.judgment)
+  lines.push("")
+  lines.push(`Winner: ${record.winner}  (confidence: ${Math.round(record.confidence * 100)}%)`)
+
+  if (record.settlement) {
+    lines.push("")
+    lines.push("─".repeat(72))
+    lines.push("SETTLEMENT PROPOSAL")
+    lines.push("─".repeat(72))
+    lines.push(record.settlement)
+  }
+
+  lines.push("")
+  lines.push("═".repeat(72))
+  lines.push("Generated by Legal AI Debate System")
+
+  const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" })
+  triggerDownload(blob, `debate_${record.id.slice(0, 8)}.txt`)
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
